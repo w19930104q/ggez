@@ -65,7 +65,7 @@ impl<'a> InternalCanvas<'a> {
             return Err(GameError::RenderError(String::from("non-MSAA rendering requires an image with exactly 1 sample, for this image use Canvas::from_msaa instead")));
         }
 
-        Self::new(gfx, 1, image.format(), |cmd| {
+        Self::new(gfx, 1, (image.width(), image.height()), image.format(), |cmd| {
             cmd.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: None,
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -112,7 +112,7 @@ impl<'a> InternalCanvas<'a> {
             )));
         }
 
-        Self::new(gfx, msaa_image.samples(), msaa_image.format(), |cmd| {
+        Self::new(gfx, msaa_image.samples(), (resolve_image.width(), resolve_image.height()), msaa_image.format(), |cmd| {
             cmd.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: None,
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -137,7 +137,7 @@ impl<'a> InternalCanvas<'a> {
 
     pub(crate) fn new(
         gfx: &'a mut GraphicsContext,
-        samples: u32,
+        samples: u32, target_size: (u32, u32),
         format: wgpu::TextureFormat,
         create_pass: impl FnOnce(&'a mut wgpu::CommandEncoder) -> wgpu::RenderPass<'a>,
     ) -> GameResult<Self> {
@@ -146,8 +146,6 @@ impl<'a> InternalCanvas<'a> {
                 "starting Canvas outside of a frame",
             )));
         }
-
-        let drawable_size = gfx.drawable_size();
 
         let wgpu = &gfx.wgpu;
         let bind_group_cache = &mut gfx.bind_group_cache;
@@ -167,8 +165,8 @@ impl<'a> InternalCanvas<'a> {
         let screen_coords = Rect {
             x: 0.,
             y: 0.,
-            w: drawable_size.0 as _,
-            h: drawable_size.1 as _,
+            w: target_size.0 as _,
+            h: target_size.1 as _,
         };
         let transform = screen_to_mat(screen_coords);
 
