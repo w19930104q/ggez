@@ -12,6 +12,53 @@ use super::{
 };
 use std::{cmp::Ordering, sync::Arc};
 
+/// A camera snapshot for 2D rendering, bundling projection matrix,
+/// scissor rectangle, and screen coordinates into a single atomic unit.
+///
+/// When switching between world-space and screen-space rendering within
+/// a single [`Canvas`], use [`Camera2D`] to ensure both the projection
+/// and clip region are captured together at draw time.
+///
+/// Create via [`Canvas::camera`] to snapshot the current state, or
+/// construct directly and apply with [`Canvas::set_camera`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct Camera2D {
+    /// The projection matrix.
+    pub projection: mint::ColumnMatrix4<f32>,
+    /// The scissor rectangle in pixel coordinates.
+    /// `(x, y, width, height)`.
+    pub scissor_rect: (u32, u32, u32, u32),
+    /// The screen-coordinate rectangle, if the projection was
+    /// last set via `set_screen_coordinates`.
+    pub screen: Option<Rect>,
+}
+
+impl Camera2D {
+    /// Create a new camera with the given projection and scissor.
+    #[inline]
+    pub fn new(
+        projection: impl Into<mint::ColumnMatrix4<f32>>,
+        scissor_rect: impl Into<(u32, u32, u32, u32)>,
+    ) -> Self {
+        Camera2D {
+            projection: projection.into(),
+            scissor_rect: scissor_rect.into(),
+            screen: None,
+        }
+    }
+
+    /// Create a camera from screen coordinates.  The scissor rect
+    /// will cover the entire screen.
+    #[inline]
+    pub fn from_screen(rect: Rect) -> Self {
+        Camera2D {
+            projection: screen_to_mat(rect).into(),
+            scissor_rect: (0, 0, rect.w as u32, rect.h as u32),
+            screen: Some(rect),
+        }
+    }
+}
+
 /// Canvases are the main method of drawing meshes and text to images in ggez.
 ///
 /// They can draw to any image that is capable of being drawn to (i.e. has been created with [`Image::new_canvas_image()`] or [`ScreenImage`]),
@@ -28,7 +75,6 @@ pub struct Canvas {
     draws: Vec<DrawCommand>,
     state: DrawState,
     original_state: DrawState,
-    screen: Option<Rect>,
     defaults: DefaultResources,
     sort_by: fn(&DrawParam, &DrawParam) -> Ordering,
 
@@ -121,6 +167,13 @@ impl Canvas {
 
         let defaults = DefaultResources::new(gfx);
 
+        let screen = Rect {
+            x: 0.,
+            y: 0.,
+            w: target.width() as _,
+            h: target.height() as _,
+        };
+
         let state = DrawState {
             shader: default_shader(),
             params: None,
@@ -129,15 +182,11 @@ impl Canvas {
             sampler: Sampler::default(),
             blend_mode: BlendMode::ALPHA,
             premul_text: true,
-            projection: glam::Mat4::IDENTITY.into(),
-            scissor_rect: (0, 0, target.width(), target.height()),
-        };
-
-        let screen = Rect {
-            x: 0.,
-            y: 0.,
-            w: target.width() as _,
-            h: target.height() as _,
+            camera: Camera2D {
+                projection: screen_to_mat(screen).into(),
+                scissor_rect: (0, 0, target.width(), target.height()),
+                screen: Some(screen),
+            },
         };
 
         let mut this = Canvas {
@@ -145,7 +194,6 @@ impl Canvas {
             draws: vec![],
             state: state.clone(),
             original_state: state,
-            screen: Some(screen),
             defaults,
             sort_by: |a, b| a.z.cmp(&b.z),
 
@@ -155,8 +203,6 @@ impl Canvas {
 
             queued_texts: Vec::new(),
         };
-
-        this.set_screen_coordinates(screen);
 
         this
     }
@@ -279,22 +325,21 @@ impl Canvas {
     /// a good source is this: <http://ncase.me/matrix/>
     #[inline]
     pub fn set_projection(&mut self, proj: impl Into<mint::ColumnMatrix4<f32>>) {
-        self.state.projection = proj.into();
-        self.screen = None;
+        self.state.camera.projection = proj.into();
+        self.state.camera.screen = None;
     }
 
     /// Gets a copy of the canvas's raw projection matrix.
     #[inline]
     pub fn projection(&self) -> mint::ColumnMatrix4<f32> {
-        self.state.projection
+        self.state.camera.projection
     }
 
     /// Premultiplies the given transformation matrix with the current projection matrix.
     pub fn mul_projection(&mut self, transform: impl Into<mint::ColumnMatrix4<f32>>) {
         self.set_projection(
-            glam::Mat4::from(transform.into()) * glam::Mat4::from(self.state.projection),
+            glam::Mat4::from(transform.into()) * glam::Mat4::from(self.state.camera.projection),
         );
-        self.screen = None;
     }
 
     /// Sets the bounds of the screen viewport. This is a shortcut for `set_projection`
@@ -311,15 +356,15 @@ impl Canvas {
     #[inline]
     pub fn set_screen_coordinates(&mut self, rect: Rect) {
         self.set_projection(screen_to_mat(rect));
-        self.screen = Some(rect);
+        self.state.camera.screen = Some(rect);
     }
 
-    /// Returns the boudns of the screen viewport, iff the projection was last set with
+    /// Returns the bounds of the screen viewport, iff the projection was last set with
     /// `set_screen_coordinates`. If the last projection was set with `set_projection` or
     /// `mul_projection`, `None` will be returned.
     #[inline]
     pub fn screen_coordinates(&self) -> Option<Rect> {
-        self.screen
+        self.state.camera.screen
     }
 
     /// Sets the scissor rectangle used when drawing. Nothing will be drawn to the canvas
@@ -345,7 +390,7 @@ impl Canvas {
         let rect_width = u32::min(image_size.0 - rect.x as u32, rect.w as u32);
         let rect_height = u32::min(image_size.1 - rect.y as u32, rect.h as u32);
 
-        self.state.scissor_rect = (rect.x as u32, rect.y as u32, rect_width, rect_height);
+        self.state.camera.scissor_rect = (rect.x as u32, rect.y as u32, rect_width, rect_height);
 
         Ok(())
     }
@@ -354,10 +399,10 @@ impl Canvas {
     #[inline]
     pub fn scissor_rect(&self) -> Rect {
         Rect::new(
-            self.state.scissor_rect.0 as f32,
-            self.state.scissor_rect.1 as f32,
-            self.state.scissor_rect.2 as f32,
-            self.state.scissor_rect.3 as f32,
+            self.state.camera.scissor_rect.0 as f32,
+            self.state.camera.scissor_rect.1 as f32,
+            self.state.camera.scissor_rect.2 as f32,
+            self.state.camera.scissor_rect.3 as f32,
         )
     }
 
@@ -365,7 +410,36 @@ impl Canvas {
     /// scissoring.
     #[inline]
     pub fn set_default_scissor_rect(&mut self) {
-        self.state.scissor_rect = self.original_state.scissor_rect;
+        self.state.camera.scissor_rect = self.original_state.camera.scissor_rect;
+    }
+
+    /// Set both the projection and scissor rectangle at once, taking
+    /// a full camera snapshot.  This is the recommended way to switch
+    /// between world-space and screen-space rendering within a single
+    /// canvas, because it guarantees the projection and clip region
+    /// are captured together at draw time.
+    ///
+    /// ```rust
+    /// # use ggez::graphics::*;
+    /// # fn f(mut canvas: Canvas, world_cam: Camera2D, ui_cam: Camera2D) {
+    /// canvas.set_camera(&world_cam);
+    /// // ... draw world ...
+    /// canvas.set_camera(&ui_cam);
+    /// // ... draw UI ...
+    /// canvas.set_camera(&world_cam);
+    /// // ... draw world overlay ...
+    /// # }
+    /// ```
+    #[inline]
+    pub fn set_camera(&mut self, camera: &Camera2D) {
+        self.state.camera = camera.clone();
+    }
+
+    /// Returns a snapshot of the current camera state (projection,
+    /// scissor rectangle, and optional screen coordinates).
+    #[inline]
+    pub fn camera(&self) -> Camera2D {
+        self.state.camera.clone()
     }
 
     /// Sets the sorting function for the final draw order of the canvas.
@@ -447,7 +521,10 @@ impl Canvas {
             InternalCanvas::from_image(gfx, self.clear, &self.target)?
         };
 
-        let mut state = self.state.clone();
+        // Start from the original (default) state so the first draw always
+        // gets a clean, predictable baseline — independent of which draw
+        // was pushed last.
+        let mut state = self.original_state.clone();
 
         // apply initial state
         canvas.set_shader(state.shader.clone());
@@ -462,12 +539,12 @@ impl Canvas {
 
         canvas.set_sampler(state.sampler);
         canvas.set_blend_mode(state.blend_mode);
-        canvas.set_projection(state.projection);
+        canvas.set_projection(state.camera.projection);
         canvas.set_premultiplied_text(state.premul_text);
-
-        if state.scissor_rect.2 > 0 && state.scissor_rect.3 > 0 {
-            canvas.set_scissor_rect(state.scissor_rect);
-        }
+        // Always explicitly set the scissor — never rely on the render-pass
+        // default, so that UI layers are not clipped by a scissor inherited
+        // from a preceding world draw.
+        canvas.set_scissor_rect(state.camera.scissor_rect);
 
         self.draws
             .sort_by(|a, b| (self.sort_by)(&a.param, &b.param));
@@ -511,12 +588,12 @@ impl Canvas {
                 canvas.set_premultiplied_text(draw.state.premul_text);
             }
 
-            if draw.state.projection != state.projection {
-                canvas.set_projection(draw.state.projection);
-            }
-
-            if draw.state.scissor_rect != state.scissor_rect {
-                canvas.set_scissor_rect(draw.state.scissor_rect);
+            // Apply camera state (projection + scissor) as an atomic pair,
+            // so that switching between world and UI cameras never leaves a
+            // stale scissor rect paired with a new projection.
+            if draw.state.camera != state.camera {
+                canvas.set_projection(draw.state.camera.projection);
+                canvas.set_scissor_rect(draw.state.camera.scissor_rect);
             }
 
             state = draw.state.clone();
@@ -540,7 +617,7 @@ impl Canvas {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 struct DrawState {
     shader: Shader,
     params: Option<(wgpu::BindGroup, wgpu::BindGroupLayout, u32)>,
@@ -549,8 +626,7 @@ struct DrawState {
     sampler: Sampler,
     blend_mode: BlendMode,
     premul_text: bool,
-    projection: mint::ColumnMatrix4<f32>,
-    scissor_rect: (u32, u32, u32, u32),
+    camera: Camera2D,
 }
 
 #[derive(Debug)]

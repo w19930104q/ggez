@@ -374,7 +374,10 @@ impl Canvas3d {
             InternalCanvas3d::from_image(gfx, self.clear, &self.target, &self.target_depth)?
         };
 
-        let mut state = self.state.clone();
+        // Start from the original (default) state so the first draw always
+        // gets a clean, predictable baseline — independent of which draw
+        // was pushed last.
+        let mut state = self.original_state.clone();
 
         // apply initial state
         canvas.set_shader(state.shader.clone());
@@ -385,10 +388,10 @@ impl Canvas3d {
         canvas.set_sampler(state.sampler);
         canvas.set_alpha_mode(state.alpha_mode);
         canvas.set_projection(state.projection);
-
-        if state.scissor_rect.2 > 0 && state.scissor_rect.3 > 0 {
-            canvas.set_scissor_rect(state.scissor_rect);
-        }
+        // Always explicitly set the scissor — never rely on the render-pass
+        // default, so that UI layers are not clipped by a scissor inherited
+        // from a preceding world draw.
+        canvas.set_scissor_rect(state.scissor_rect);
 
         self.draws
             .sort_by(|a, b| (self.sort_by)(&a.param, &b.param));

@@ -718,3 +718,20 @@ pub(crate) fn screen_to_mat(screen: Rect) -> glam::Mat4 {
         1.,
     )
 }
+
+/// Inverse of `screen_to_mat`: recover the screen-coordinate [`Rect`]
+/// from an orthographic projection matrix.
+pub(crate) fn mat_to_screen(proj: glam::Mat4) -> Rect {
+    // directx orthographic: col0[0]=2/(r-l), col1[1]=2/(t-b)
+    let sx = 2.0 / proj.col(0)[0];
+    let sy = 2.0 / proj.col(1)[1];
+    // col3[0] = -(r+l)/(r-l), so r+l = -col3[0] * sx
+    let sum_x = -proj.col(3)[0] * sx;
+    let sum_y = -proj.col(3)[1] * sy;
+    Rect {
+        x: (sum_x - sx) / 2.0,
+        y: (sum_y - sy) / 2.0,
+        w: sx,
+        h: sy,
+    }
+}
