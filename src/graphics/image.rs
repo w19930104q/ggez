@@ -7,6 +7,7 @@ use image::ImageEncoder;
 use std::{
     collections::BTreeMap,
     path::Path,
+    sync::atomic::{AtomicU64, Ordering},
     sync::{Arc, RwLock},
 };
 
@@ -26,7 +27,8 @@ pub struct Image {
     pub(crate) width: u32,
     pub(crate) height: u32,
     pub(crate) samples: u32,
-    pub(crate) cache: Arc<RwLock<BTreeMap<wgpu::Sampler, wgpu::BindGroup>>>,
+    pub(crate) generation: Arc<AtomicU64>,
+    pub(crate) cache: Arc<RwLock<BTreeMap<(wgpu::Sampler, u64), wgpu::BindGroup>>>,
 }
 
 impl Image {
@@ -109,6 +111,87 @@ impl Image {
     ) -> Self {
         let gfx = gfx.retrieve();
         Self::from_pixels_wgpu(&gfx.wgpu, pixels, format, width, height)
+    }
+
+    /// Replaces the image content in-place with new pixel data.
+    ///
+    /// Unlike [`Image::from_pixels`], this updates the image **in place**, so all
+    /// existing clones of this `Image` immediately see the new content.
+    /// The internal content generation counter is bumped, ensuring any cached
+    /// bind groups are invalidated and recreated on the next draw.
+    ///
+    /// The new pixel data must have the same dimensions and format as the
+    /// existing image. If you need to change dimensions, create a new
+    /// [`Image`] with [`Image::from_pixels`] instead.
+    pub fn replace_with_pixels(
+        &self,
+        gfx: &impl Has<GraphicsContext>,
+        pixels: &[u8],
+        format: ImageFormat,
+        width: u32,
+        height: u32,
+    ) {
+        let gfx = gfx.retrieve();
+        assert_eq!(
+            width, self.width,
+            "replace_with_pixels: new width {width} must match existing width {}",
+            self.width
+        );
+        assert_eq!(
+            height, self.height,
+            "replace_with_pixels: new height {height} must match existing height {}",
+            self.height
+        );
+        assert_eq!(
+            format, self.format,
+            "replace_with_pixels: new format {format:?} must match existing format {:?}",
+            self.format
+        );
+
+        gfx.wgpu.queue.write_texture(
+            self.view.texture().as_image_copy(),
+            pixels,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(format.block_copy_size(None).unwrap() * width),
+                rows_per_image: None,
+            },
+            wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+        );
+
+        self.generation.fetch_add(1, Ordering::Release);
+    }
+
+    /// Replaces the image content in-place with data decoded from an encoded
+    /// image (e.g. PNG or JPEG).
+    ///
+    /// Like [`Image::replace_with_pixels`], this updates in place so all clones
+    /// see the new content and cached bind groups are invalidated.
+    ///
+    /// The decoded image must have the same dimensions and format as the
+    /// existing image.
+    pub fn replace_with_bytes(
+        &self,
+        gfx: &impl Has<GraphicsContext>,
+        encoded: &[u8],
+    ) -> Result<(), GameError> {
+        let decoded = image::load_from_memory(encoded)
+            .map_err(|_| GameError::ResourceLoadError(String::from("failed to load image")))?;
+        let rgba8 = decoded.to_rgba8();
+        let (width, height) = (rgba8.width(), rgba8.height());
+
+        self.replace_with_pixels(
+            gfx,
+            rgba8.as_ref(),
+            ImageFormat::Rgba8UnormSrgb,
+            width,
+            height,
+        );
+        Ok(())
     }
 
     pub(crate) fn from_pixels_wgpu(
@@ -217,6 +300,7 @@ impl Image {
             width,
             height,
             samples,
+            generation: Arc::new(AtomicU64::new(0)),
             cache: Arc::new(RwLock::new(BTreeMap::default())),
         }
     }
@@ -383,8 +467,9 @@ impl Image {
         sampler: wgpu::Sampler,
         device: &wgpu::Device,
     ) -> wgpu::BindGroup {
+        let gen = self.generation.load(Ordering::Acquire);
         // Fast path: already in cache
-        if let Some(buffer) = self.cache.read().unwrap().get(&sampler) {
+        if let Some(buffer) = self.cache.read().unwrap().get(&(sampler, gen)) {
             return buffer.clone();
         }
 
@@ -392,8 +477,8 @@ impl Image {
         self.cache
             .write()
             .unwrap()
-            .entry(sampler)
-            .or_insert_with_key(|sampler| {
+            .entry((sampler, gen))
+            .or_insert_with_key(|&(sampler, _)| {
                 BindGroupBuilder::new()
                     .image(&self.view, wgpu::ShaderStages::FRAGMENT)
                     .sampler(sampler, wgpu::ShaderStages::FRAGMENT)
@@ -401,6 +486,26 @@ impl Image {
                     .0
             })
             .clone()
+    }
+
+    /// Returns the current content generation (version) of this image.
+    ///
+    /// The generation is incremented each time the image content is replaced
+    /// via [`Image::replace_with_pixels`] or [`Image::replace_with_bytes`].
+    /// It can be used to detect whether cached draw data is stale.
+    #[inline]
+    pub fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+
+    /// Manually bump the content generation.
+    ///
+    /// Call this after writing texture data directly through the raw wgpu
+    /// handle (obtained via [`Image::wgpu`]) to ensure cached bind groups
+    /// are invalidated.
+    #[inline]
+    pub fn mark_content_changed(&self) {
+        self.generation.fetch_add(1, Ordering::Release);
     }
 }
 
